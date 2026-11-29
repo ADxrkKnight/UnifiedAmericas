@@ -1,0 +1,389 @@
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result};
+
+use crate::Converter;
+
+/// Identifies one conversion result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheKey(blake3::Hash);
+
+impl CacheKey {
+    pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(converter.id().as_bytes());
+        h.update(&[0]);
+        h.update(&converter.version().to_le_bytes());
+        h.update(input);
+        CacheKey(h.finalize())
+    }
+
+    pub fn to_hex(&self) -> String {
+        self.0.to_hex().to_string()
+    }
+}
+
+/// How many entries a bounded cache writes between prunes.
+///
+/// A prune walks the whole directory, so it runs off the thread that asked
+/// for the translation: a miss costs a translation anyway, but it must not
+/// also cost a scan of a cache that may hold hundreds of thousands of files.
+pub const PRUNE_EVERY: u64 = 256;
+
+/// Content-addressed store under the user's cache directory.
+///
+/// A cache opened with a byte budget brings itself back under it: it measures
+/// and prunes once at open, then after every [`PRUNE_EVERY`] entries written.
+/// Without one it grows for as long as translations differ (the audits in
+/// `docs/memory-audit` record 16 GB of entries accumulated across translator
+/// builds) — the cap is the difference between a cache and a leak.
+#[derive(Debug, Clone)]
+pub struct Cache {
+    root: PathBuf,
+    /// `None`: no cap (the caller asked for 0).
+    budget: Option<u64>,
+    /// Entries written since the process started, for the prune cadence.
+    writes: Arc<AtomicU64>,
+}
+
+impl Cache {
+    /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
+    ///
+    /// Unbounded: for a cache whose entries nothing else owns (a one-shot
+    /// conversion), use [`Cache::open_with_budget`] so it cannot grow without
+    /// limit.
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_budget(root, 0)
+    }
+
+    /// Opens (creating) a cache at `root` with a byte budget; `0` is no cap.
+    /// Refuses locations inside the repo.
+    ///
+    /// With a budget, the directory is pruned at open and then every
+    /// [`PRUNE_EVERY`] writes, oldest entries first (`victory_mem::disk`).
+    /// Both prunes run on a thread of their own, so opening a 16 GB cache
+    /// does not delay the first frame.
+    pub fn open_with_budget(root: impl Into<PathBuf>, budget_bytes: u64) -> Result<Self> {
+        let root = root.into();
+        victory_core::ensure_outside_repo(&root)?;
+        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let cache = Cache {
+            root,
+            budget: (budget_bytes > 0).then_some(budget_bytes),
+            writes: Arc::new(AtomicU64::new(0)),
+        };
+        if cache.budget.is_some() {
+            cache.prune_in_background();
+        }
+        Ok(cache)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The byte budget, if this cache has one.
+    pub fn budget(&self) -> Option<u64> {
+        self.budget
+    }
+
+    /// What the directory holds now.
+    pub fn usage(&self) -> io::Result<victory_mem::Usage> {
+        victory_mem::disk::measure(&self.root)
+    }
+
+    /// Measures and prunes now, on this thread. `None` when the cache has no
+    /// budget (nothing was removed).
+    pub fn prune_now(&self) -> io::Result<Option<victory_mem::PruneReport>> {
+        let Some(budget) = self.budget else {
+            return Ok(None);
+        };
+        let report = victory_mem::disk::prune(&self.root, budget)?;
+        tracing::info!(
+            root = %self.root.display(),
+            budget_mb = budget >> 20,
+            held_mb = report.measured.mib(),
+            kept_mb = report.kept.mib(),
+            removed = report.removed_files,
+            removed_mb = report.removed_bytes >> 20,
+            too_new = report.too_new,
+            failed = report.failed,
+            under_budget = report.under_budget,
+            "cache pruned to its budget"
+        );
+        Ok(Some(report))
+    }
+
+    fn prune_in_background(&self) {
+        let cache = self.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = cache.prune_now() {
+                tracing::warn!(root = %cache.root.display(), %error, "cache prune failed");
+            }
+        });
+    }
+
+    /// Counts a write, and prunes in the background when it is time.
+    fn note_write(&self) {
+        if self.budget.is_none() {
+            return;
+        }
+        let n = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(PRUNE_EVERY) {
+            self.prune_in_background();
+        }
+    }
+
+    pub fn path_for(&self, key: &CacheKey) -> PathBuf {
+        let hex = key.to_hex();
+        self.root.join(&hex[..2]).join(&hex[2..])
+    }
+
+    /// Returns the cached output for `input`, converting it first if needed.
+    pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        let key = CacheKey::new(converter, input);
+        let path = self.path_for(&key);
+        if path.is_file() {
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let dir = path.parent().expect("hashed path has a parent");
+        std::fs::create_dir_all(dir)?;
+        // Write-then-rename so readers never see partial output.
+        let (tmp, mut file) = tempfile_in(dir)?;
+        let written = file.write_all(&output);
+        drop(file);
+        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
+        if published.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        published?;
+        self.note_write();
+        Ok(path)
+    }
+}
+
+fn tempfile_in(dir: &Path) -> io::Result<(PathBuf, File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    create_tempfile_in(dir, &COUNTER)
+}
+
+fn create_tempfile_in(dir: &Path, counter: &AtomicU64) -> io::Result<(PathBuf, File)> {
+    // An interrupted writer can leave a file behind, and process IDs are
+    // reused. Keep it intact and try a new name rather than failing a miss.
+    for _ in 0..128 {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!(".tmp-{}-{n}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique cache staging file after 128 attempts",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Upper {
+        version: u32,
+        runs: AtomicUsize,
+    }
+
+    impl Converter for Upper {
+        fn id(&self) -> &'static str {
+            "test.upper"
+        }
+        fn version(&self) -> u32 {
+            self.version
+        }
+        fn convert(&self, input: &[u8]) -> Result<Vec<u8>> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            Ok(input.to_ascii_uppercase())
+        }
+    }
+
+    #[test]
+    fn converts_once_then_hits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let a = cache.get_or_convert(&conv, b"abc").unwrap();
+        let b = cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
+        assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_publication_removes_the_staging_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let path = cache.path_for(&CacheKey::new(&conv, b"abc"));
+        std::fs::create_dir_all(&path).unwrap();
+
+        assert!(cache.get_or_convert(&conv, b"abc").is_err());
+        assert!(path.is_dir());
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn staging_retries_collisions_without_changing_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        for n in 0..2 {
+            std::fs::write(
+                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
+                b"stale",
+            )
+            .unwrap();
+        }
+
+        let (path, mut file) = create_tempfile_in(dir.path(), &counter).unwrap();
+        file.write_all(b"fresh").unwrap();
+        drop(file);
+        assert_eq!(
+            path.file_name().unwrap(),
+            format!(".tmp-{}-2", std::process::id()).as_str()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+        for n in 0..2 {
+            assert_eq!(
+                std::fs::read(dir.path().join(format!(".tmp-{}-{n}", std::process::id()))).unwrap(),
+                b"stale"
+            );
+        }
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn staging_collision_retries_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        for n in 0..128 {
+            std::fs::write(
+                dir.path().join(format!(".tmp-{}-{n}", std::process::id())),
+                b"stale",
+            )
+            .unwrap();
+        }
+
+        let error = create_tempfile_in(dir.path(), &counter).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(counter.load(Ordering::Relaxed), 128);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 128);
+    }
+
+    #[test]
+    fn staging_does_not_retry_other_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = AtomicU64::new(0);
+        let missing = dir.path().join("missing");
+
+        let error = create_tempfile_in(&missing, &counter).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn version_bump_invalidates() {
+        let v1 = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        let v2 = Upper {
+            version: 2,
+            runs: AtomicUsize::new(0),
+        };
+        assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+    }
+
+    #[test]
+    fn an_unbounded_cache_never_prunes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open(tmp.path().join("cache")).unwrap();
+        assert_eq!(cache.budget(), None);
+        assert_eq!(cache.prune_now().unwrap(), None);
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        cache.get_or_convert(&conv, b"abc").unwrap();
+        assert_eq!(cache.usage().unwrap().files, 1);
+    }
+
+    #[test]
+    fn a_budgeted_cache_measures_and_prunes_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open_with_budget(&root, 1 << 20).unwrap();
+        assert_eq!(cache.budget(), Some(1 << 20));
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        for input in [b"abc".as_slice(), b"def".as_slice(), b"ghi".as_slice()] {
+            cache.get_or_convert(&conv, input).unwrap();
+        }
+        let usage = cache.usage().unwrap();
+        assert_eq!(usage.files, 3);
+        assert_eq!(usage.bytes, 9, "three 3-byte translations");
+        // The budget is far above what is held: nothing is removed.
+        let report = cache.prune_now().unwrap().expect("a budgeted cache prunes");
+        assert_eq!(report.removed_files, 0);
+        assert!(report.under_budget);
+    }
+
+    #[test]
+    fn a_budget_below_what_is_held_keeps_fresh_entries_but_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Cache::open_with_budget(tmp.path().join("cache"), 1).unwrap();
+        let conv = Upper {
+            version: 1,
+            runs: AtomicUsize::new(0),
+        };
+        cache.get_or_convert(&conv, b"abc").unwrap();
+        // The entry was just written: `victory_mem::disk`'s grace period keeps
+        // a prune from deleting an entry a writer may still be publishing, and
+        // the report says the budget was not met rather than pretending.
+        let report = cache.prune_now().unwrap().expect("a budgeted cache prunes");
+        assert_eq!(report.removed_files, 0);
+        assert_eq!(report.too_new, 1);
+        assert!(!report.under_budget);
+        assert!(cache.path_for(&CacheKey::new(&conv, b"abc")).is_file());
+    }
+
+    #[test]
+    fn refuses_cache_inside_repo() {
+        let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("cache");
+        assert!(Cache::open(inside).is_err());
+    }
+}

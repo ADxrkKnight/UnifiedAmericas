@@ -1,0 +1,196 @@
+//! `victory-bench`: measurement, not estimation.
+//!
+//! Three commands, each of which reports figures it read and nothing else:
+//!
+//! - `dump`: a frametime dump written by the engine (`VICTORY_FRAMETIME_DUMP`)
+//!   against the 30 FPS budget: mean, p99, 1 % low, the worst frame, and how
+//!   many intervals went past 33.33 ms.
+//! - `cache`: what a cache directory holds, and what bringing it under a
+//!   budget removes (the same policy the engine applies at open).
+//! - `watch`: a program started and sampled while it runs: wall time, average
+//!   and peak private bytes, working set, and CPU time. For a title run this
+//!   is the RAM and CPU column of a benchmark table.
+//!
+//! Figures this tool does not read are not printed. GPU utilisation, VRAM,
+//! temperatures and power are not measured here: they need performance
+//! counters or vendor APIs that this tool does not open, and a report must
+//! not guess them.
+
+mod watch;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use victory_perf::FrameBudget;
+use victory_perf::dump::Dump;
+
+#[derive(Parser)]
+#[command(
+    name = "victory-bench",
+    version,
+    about = "Measure a run: frametime dumps, cache budgets, process memory"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Read a frametime dump and judge it against a frame-rate budget.
+    Dump {
+        /// The CSV the engine wrote (`VICTORY_FRAMETIME_DUMP`).
+        path: PathBuf,
+        /// The target frame rate.
+        #[arg(long, default_value_t = 30.0)]
+        fps: f64,
+        /// Print the report as JSON as well as the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure a cache directory, and optionally bring it under a budget.
+    Cache {
+        /// The cache directory.
+        path: PathBuf,
+        /// The byte budget in MiB (0: no cap).
+        #[arg(long, default_value_t = 4096)]
+        budget_mb: u64,
+        /// Remove the oldest entries until the budget is met.
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Start a program and sample it while it runs.
+    Watch {
+        /// Sampling interval in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        interval_ms: u64,
+        /// Print the result as JSON as well as the table.
+        #[arg(long)]
+        json: bool,
+        /// The program and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        program: Vec<String>,
+    },
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Dump { path, fps, json } => dump(&path, fps, json),
+        Command::Cache {
+            path,
+            budget_mb,
+            prune,
+        } => cache(&path, budget_mb, prune),
+        Command::Watch {
+            interval_ms,
+            json,
+            program,
+        } => watch::run(&program, interval_ms, json),
+    }
+}
+
+/// Reads and reports a dump.
+fn dump(path: &std::path::Path, fps: f64, json: bool) -> Result<()> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let dump = Dump::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+    let budget = FrameBudget::fps(fps);
+    let Some(report) = dump.report(&budget) else {
+        anyhow::bail!("{} holds no frames", path.display());
+    };
+    let s = &report.summary;
+    let v = &report.verdict;
+
+    for (key, value) in &report.metadata {
+        if matches!(
+            key.as_str(),
+            "gpu" | "cpu" | "driver" | "display" | "os" | "ram"
+        ) {
+            println!("{key:<14} {value}");
+        }
+    }
+    println!();
+    println!("{:<28} {:>12}", "metric", "value");
+    println!("{:<28} {:>12}", "intervals", s.intervals);
+    println!("{:<28} {:>12}", "frames", s.frames);
+    println!("{:<28} {:>12.3}", "seconds", s.seconds);
+    println!("{:<28} {:>12.2}", "mean FPS", s.mean_fps);
+    println!("{:<28} {:>12.2}", "mean frame (ms)", s.mean_ms);
+    println!(
+        "{:<28} {:>12.2}",
+        "p99 of interval maxima",
+        v.p99_ms.unwrap_or(0.0)
+    );
+    println!("{:<28} {:>12.2}", "1% low (ms)", v.low1_ms.unwrap_or(0.0));
+    println!("{:<28} {:>12.2}", "worst frame (ms)", s.worst_ms);
+    println!(
+        "{:<28} {:>12.2}",
+        "std dev of maxima (ms)",
+        v.std_dev_ms.unwrap_or(0.0)
+    );
+    println!(
+        "{:<28} {:>12}",
+        "intervals over budget", s.intervals_over_budget
+    );
+    println!(
+        "{:<28} {:>12.2} %",
+        "intervals over budget",
+        100.0 * s.intervals_over_budget as f64 / s.intervals.max(1) as f64
+    );
+    println!();
+    println!(
+        "target {} FPS ({:.2} ms): {}",
+        v.target_fps,
+        v.interval_ms,
+        if v.met { "MET" } else { "NOT MET" }
+    );
+    for failure in &v.failures {
+        println!("  - {failure}");
+    }
+    println!();
+    println!("note: a dump holds one row per summary interval, so the percentiles");
+    println!("      above are of each interval's worst frame, not of every frame.");
+
+    if json {
+        println!();
+        println!("{}", report.to_json());
+    }
+    Ok(())
+}
+
+/// Measures (and optionally prunes) a cache directory.
+fn cache(path: &std::path::Path, budget_mb: u64, prune: bool) -> Result<()> {
+    let budget = budget_mb << 20;
+    let before = victory_mem::disk::measure(path)
+        .with_context(|| format!("measuring {}", path.display()))?;
+    println!("cache          {}", path.display());
+    println!("entries        {}", before.files);
+    println!("bytes          {} ({} MiB)", before.bytes, before.mib());
+    println!("budget         {} MiB", budget_mb);
+    if prune {
+        let report = victory_mem::disk::prune(path, budget)
+            .with_context(|| format!("pruning {}", path.display()))?;
+        println!();
+        println!(
+            "removed        {} entries, {} MiB",
+            report.removed_files,
+            report.removed_bytes >> 20
+        );
+        println!(
+            "kept           {} entries, {} MiB",
+            report.kept.files,
+            report.kept.mib()
+        );
+        println!(
+            "too new        {} (inside the writer grace period)",
+            report.too_new
+        );
+        println!("failed         {}", report.failed);
+        println!(
+            "under budget   {}",
+            if report.under_budget { "yes" } else { "no" }
+        );
+    }
+    Ok(())
+}

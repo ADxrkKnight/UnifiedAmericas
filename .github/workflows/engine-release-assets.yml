@@ -1,0 +1,60 @@
+name: Vertex engine release assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Also build the diagnostics engine
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build standard engine
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p victory
+          New-Item -ItemType Directory -Path release-assets
+          Copy-Item target/release/victory.exe release-assets/victory-standard.exe
+      - name: Build diagnostics engine
+        if: inputs.diagnostics
+        shell: pwsh
+        run: |
+          cargo build --locked --profile diag -p victory --features diagnostics
+          Copy-Item target/diag/victory.exe release-assets/victory-diagnostics.exe
+      - name: Build and smoke-test the Windows setup
+        shell: pwsh
+        run: |
+          cargo build --locked --release --manifest-path apps/vertex-launcher/src-tauri/Cargo.toml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $params = @{
+              Source = (Get-Location).Path
+              Launcher = 'apps/vertex-launcher/src-tauri/target/release/vertex-launcher.exe'
+              Engine = 'release-assets/victory-standard.exe'
+              Output = 'release-assets/Vertex-Setup.exe'
+          }
+          if (Test-Path 'release-assets/victory-diagnostics.exe') {
+              $params.DiagnosticsEngine = 'release-assets/victory-diagnostics.exe'
+          }
+          ./installer/Build-VertexSetup.ps1 @params
+          $path = Join-Path $env:RUNNER_TEMP ('Vertex setup ' + [guid]::NewGuid())
+          $p = Start-Process -FilePath 'release-assets/Vertex-Setup.exe' -ArgumentList @('--quiet-install', ('"{0}"' -f $path)) -WindowStyle Hidden -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer smoke test failed ($($p.ExitCode))." }
+          if ((Get-FileHash "$path/bin/victory.exe").Hash -ne (Get-FileHash $params.Engine).Hash) {
+              throw 'Installed engine differs from the release engine.'
+          }
+          Compress-Archive -Path "$path/*" -DestinationPath 'release-assets/Vertex-Windows-x64.zip'
+          Get-ChildItem release-assets -File | Sort-Object Name | ForEach-Object {
+              '{0}  {1}' -f (Get-FileHash $_.FullName).Hash.ToLowerInvariant(), $_.Name
+          } | Set-Content release-assets/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vertex-engine-release-assets
+          path: release-assets/*
+          if-no-files-found: error

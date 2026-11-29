@@ -1,0 +1,89 @@
+# Benchmarking
+
+The target is a stable 30 frames a second: 33.33 ms a frame, with the 1 % low
+close to the mean. This page is the procedure, the tools, and the honest state
+of what has been measured.
+
+## Tools in this tree
+
+| Tool | What it reads | What it reports |
+|---|---|---|
+| `victory-bench watch -- <program>` | the child process, sampled | wall time, private bytes (mean/peak), working set (mean/peak), CPU share of the machine and of one core |
+| `victory-bench dump <csv>` | a frametime dump written by the engine | mean FPS, mean frame, p99 of interval maxima, 1 % low, worst frame, intervals over 33.33 ms, and the budget verdict |
+| `victory-bench cache <dir> --budget-mb N [--prune]` | a cache directory | entries, bytes, what a prune removed, whether the budget is met |
+| `victory reference <exe>` | a title executable, read-only | whether the frame-rate patch matches that build, site by site |
+| `VICTORY_FRAMETIME_DUMP=<csv>` | the engine, every present | the per-interval CSV the `dump` command reads |
+
+`victory-bench` prints only figures it read. GPU utilisation, VRAM totals,
+temperatures and power are **not** measured by it: they need performance
+counters or vendor APIs, and a report must not guess them.
+
+## Producing a gameplay comparison table
+
+Run the same save, route, camera, resolution, graphics mode and cache state
+for both builds. Three passes each, cold cache and warm cache.
+
+```powershell
+# engine with an isolated cache and data directory, at the 30 FPS target
+$env:VICTORY_FRAME_INTERVAL_MS   = '33.333'
+$env:VICTORY_FRAMETIME_DUMP      = 'D:\bench\run-01.csv'
+$env:VICTORY_CACHE_DIR           = 'D:\bench\cache'
+$env:VICTORY_DATA_DIR            = 'D:\bench\data'
+
+# memory and CPU while it runs (-ArgumentList keeps the arguments together)
+victory-bench watch --interval-ms 250 -- victory.exe run game_scarlett_master.exe --execute
+
+# then judge the dump
+victory-bench dump D:\bench\run-01.csv --fps 30 --json
+```
+
+Repeat for the baseline build, with separate cache/data directories and the
+same warmed cache contents. Compare the tables; do not compare a cold run
+with a warm one.
+
+For a cache-budget check:
+
+```powershell
+victory-bench cache D:\bench\cache --budget-mb 4096 --prune
+```
+
+## What has been measured in this tree
+
+Everything below was run on the development machine (Ryzen 7 5800X3D,
+RTX 4070 12 GB, 32 GB, Windows 11). **No gameplay run was performed**, so no
+FPS, frame-time, VRAM or GPU figure appears anywhere in this repository: those
+need the title's own data files and a display session.
+
+| Measurement | Result | Date |
+|---|---|---|
+| Engine release build, clean tree | 1 m 03 s (`cargo build --release -p victory`) | 2026-11-29 |
+| `victory reference` on the supplied title build | 3 of 3 frame-rate sites match; data addresses inside the image | 2026-11-29 |
+| `victory-bench watch` over `victory reference` | 0.132 s, 7 samples, private mean 64 MiB / peak 130 MiB, 70.9 % of one core | 2026-11-29 |
+| `victory-gpu` library tests | see the test log in the final report | 2026-11-29 |
+| `victory-mem`, `victory-perf`, `victory-pipeline`, `victory-core` tests | 26 + 29 + 14 + 2 passed | 2026-11-29 |
+| Shader-cache budget | policy and tests; no title run, so no eviction volume yet | 2026-11-29 |
+
+## Reading a dump honestly
+
+`VICTORY_FRAMETIME_DUMP` writes **one row per summary interval**, not one row
+per frame. So:
+
+- the mean is over every frame the interval counted;
+- the percentiles are of each interval's **worst** frame, not of every frame;
+- a per-frame 1 % low cannot be recovered from a dump.
+
+`victory-bench dump` says this under its table. A run that needs per-frame
+percentiles must record every frame, which the engine does not currently do
+without the diagnostics build.
+
+## The verdict
+
+`victory-perf` judges a run on four rules, all stated in the output:
+
+1. mean frame time ≤ the interval (33.33 ms at 30 FPS);
+2. p99 ≤ the interval + 10 %;
+3. 1 % low ≤ 1.5 × the interval;
+4. no frame past 4 × the interval.
+
+A run that alternates 16.6 and 50 ms frames has a mean of 33.3 ms and still
+fails rule 2 — which is the point: the mean alone hides stutter.
