@@ -288,7 +288,9 @@ impl Columns {
         Ok(Row {
             t_ms: integer("t_ms", self.t_ms)?,
             frame: u64::try_from(integer("frame", self.frame)?).unwrap_or(u64::MAX),
-            frames: u64::try_from(integer("frames", self.frames)?).unwrap_or(u64::MAX),
+            // Written with three decimals by the engine (`9.000`), so it is
+            // read as a number and rounded, not as an integer literal.
+            frames: number("frames", self.frames)?.max(0.0).round() as u64,
             ms_per_frame: number("ms_per_frame", self.ms_per_frame)?,
             frame_ms_max: number("frame_ms_max", self.frame_ms_max)?,
             frame_ms_avg: number("frame_ms_avg", self.frame_ms_avg)?,
