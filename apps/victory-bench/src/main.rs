@@ -19,6 +19,7 @@
 //! not guess them.
 
 mod alloc;
+mod gpu;
 mod watch;
 
 use std::path::PathBuf;
@@ -27,6 +28,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use victory_perf::FrameBudget;
 use victory_perf::dump::Dump;
+use victory_perf::frames::{self, Frames};
 
 #[derive(Parser)]
 #[command(
@@ -51,6 +53,10 @@ enum Command {
         /// Print the report as JSON as well as the table.
         #[arg(long)]
         json: bool,
+        /// The per-frame file (`…-frames.csv`), written beside the summary
+        /// when `VICTORY_FRAMETIME_DUMP_FRAMES=1` is set.
+        #[arg(long)]
+        frames: Option<PathBuf>,
     },
     /// Measure a cache directory, and optionally bring it under a budget.
     Cache {
@@ -80,6 +86,10 @@ enum Command {
         /// Print the result as JSON as well as the table.
         #[arg(long)]
         json: bool,
+        /// Also read the card: PDH utilisation and local VRAM, NVML
+        /// temperature and power.
+        #[arg(long)]
+        gpu: bool,
         /// The program and its arguments, after `--`.
         #[arg(last = true, required = true)]
         program: Vec<String>,
@@ -88,7 +98,12 @@ enum Command {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Dump { path, fps, json } => dump(&path, fps, json),
+        Command::Dump {
+            path,
+            fps,
+            json,
+            frames,
+        } => dump(&path, fps, json, frames.as_deref()),
         Command::Cache {
             path,
             budget_mb,
@@ -101,13 +116,30 @@ fn main() -> Result<()> {
         Command::Watch {
             interval_ms,
             json,
+            gpu,
             program,
-        } => watch::run(&program, interval_ms, json),
+        } => watch::run(&program, interval_ms, json, gpu),
     }
 }
 
-/// Reads and reports a dump.
-fn dump(path: &std::path::Path, fps: f64, json: bool) -> Result<()> {
+/// Reads and reports a dump: either the summary intervals, or the per-frame
+/// file when that is what was given (`--frames`, or a `…-frames.csv` path).
+fn dump(
+    path: &std::path::Path,
+    fps: f64,
+    json: bool,
+    frames_path: Option<&std::path::Path>,
+) -> Result<()> {
+    let path_is_frames = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("-frames");
+    if let Some(file) = frames_path.or(path_is_frames.then_some(path)) {
+        // An explicit --frames means `path` is the summary, for the capture's
+        // own overhead; a frames path given alone has no summary to read.
+        let summary = frames_path.map(|_| path);
+        return frames_report(file, summary, json);
+    }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let dump = Dump::parse(&text).with_context(|| format!("parsing {}", path.display()))?;
@@ -171,6 +203,90 @@ fn dump(path: &std::path::Path, fps: f64, json: bool) -> Result<()> {
     if json {
         println!();
         println!("{}", report.to_json());
+    }
+    Ok(())
+}
+
+/// Reports a per-frame capture: the figures a summary cannot give.
+fn frames_report(
+    file: &std::path::Path,
+    summary: Option<&std::path::Path>,
+    json: bool,
+) -> Result<()> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let parsed = Frames::parse(&text).with_context(|| format!("parsing {}", file.display()))?;
+    let f = parsed
+        .figures()
+        .with_context(|| format!("{} holds no frames", file.display()))?;
+
+    println!("capture        per frame ({})", file.display());
+    println!("frames         {}", f.frames);
+    println!("seconds        {:.3}", f.seconds);
+    println!("mean FPS       {:.2}", f.mean_fps);
+    println!(
+        "1% low FPS     {:.2}  ({:.2} ms mean of the slowest 1%)",
+        f.low1_fps, f.low1_ms
+    );
+    println!(
+        "0.1% low FPS   {:.2}  ({:.2} ms mean of the slowest 0.1%)",
+        f.low01_fps, f.low01_ms
+    );
+    println!();
+    println!("{:<28} {:>12}", "frame time", "ms");
+    println!("{:<28} {:>12.2}", "mean", f.mean_ms);
+    println!("{:<28} {:>12.2}", "p50", f.p50_ms);
+    println!("{:<28} {:>12.2}", "p95", f.p95_ms);
+    println!("{:<28} {:>12.2}", "p99", f.p99_ms);
+    println!("{:<28} {:>12.2}", "p99.9", f.p999_ms);
+    println!("{:<28} {:>12.2}", "max", f.max_ms);
+    println!();
+    println!("{:<28} {:>12}", "gaps (> 2x median)", f.gaps);
+    if f.gaps > 0 {
+        println!("{:<28} {:>12.2}", "longest gap (ms)", f.longest_gap_ms);
+    }
+
+    if let Some(summary) = summary {
+        let text = std::fs::read_to_string(summary)
+            .with_context(|| format!("reading {}", summary.display()))?;
+        match frames::capture_overhead(&text) {
+            Some((us, frames)) => {
+                println!(
+                    "{:<28} {:>12.3} us/frame over {frames} frames",
+                    "capture overhead", us
+                );
+            }
+            None => println!("{:<28} {:>12}", "capture overhead", "not recorded"),
+        }
+    } else {
+        println!(
+            "{:<28} {:>12}",
+            "capture overhead", "pass --frames <summary>"
+        );
+    }
+    println!();
+    println!("note: the 1% and 0.1% lows are of real frames, not of interval maxima.");
+
+    if json {
+        println!();
+        println!(
+            "{{\"frames\":{},\"seconds\":{:.3},\"mean_fps\":{:.3},\"mean_ms\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"p999_ms\":{:.3},\"max_ms\":{:.3},\"low1_ms\":{:.3},\"low1_fps\":{:.3},\"low01_ms\":{:.3},\"low01_fps\":{:.3},\"gaps\":{},\"longest_gap_ms\":{:.3}}}",
+            f.frames,
+            f.seconds,
+            f.mean_fps,
+            f.mean_ms,
+            f.p50_ms,
+            f.p95_ms,
+            f.p99_ms,
+            f.p999_ms,
+            f.max_ms,
+            f.low1_ms,
+            f.low1_fps,
+            f.low01_ms,
+            f.low01_fps,
+            f.gaps,
+            f.longest_gap_ms
+        );
     }
     Ok(())
 }

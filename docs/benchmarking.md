@@ -8,16 +8,42 @@ of what has been measured.
 
 | Tool | What it reads | What it reports |
 |---|---|---|
-| `victory-bench watch -- <program>` | the child process, sampled | wall time, private bytes (mean/peak), working set (mean/peak), CPU share of the machine and of one core |
+| `victory-bench watch --gpu -- <program>` | the child process and the card, sampled | wall time, private bytes (mean/peak), working set (mean/peak), CPU share, plus 3D utilisation, local VRAM, temperature and power |
 | `victory-bench dump <csv>` | a frametime dump written by the engine | mean FPS, mean frame, p99 of interval maxima, 1 % low, worst frame, intervals over 33.33 ms, and the budget verdict |
 | `victory-bench cache <dir> --budget-mb N [--prune]` | a cache directory | entries, bytes, what a prune removed, whether the budget is met |
 | `victory-bench alloc` | both allocators, fixed patterns | ns per allocation, MiB/s, and the system/mimalloc ratio |
 | `victory reference <exe>` | a title executable, read-only | whether the frame-rate patch matches that build, site by site |
 | `VICTORY_FRAMETIME_DUMP=<csv>` | the engine, every present | the per-interval CSV the `dump` command reads |
 
-`victory-bench` prints only figures it read. GPU utilisation, VRAM totals,
-temperatures and power are **not** measured by it: they need performance
-counters or vendor APIs, and a report must not guess them.
+`victory-bench` prints only figures it read. With `--gpu` it reads the card
+through two sources that need no administrator rights and install nothing:
+Windows PDH (`\GPU Engine(*)\Utilization Percentage` for the process's 3D
+engine, `\GPU Process Memory(*)\Local Usage` for its local VRAM) and NVML
+from the installed NVIDIA driver (temperature, board power). A source that is
+not there, or a sample that fails, is printed as `unavailable` — never as a
+zero, which would read as a measurement.
+
+The card's figures are reported apart from the CPU frame times: a utilisation
+percentage does not imply a frame time, and nothing here infers one from the
+other.
+
+## Per-frame capture
+
+The summary dump has one row per second, so it cannot give a per-frame 1 % low.
+Add `VICTORY_FRAMETIME_DUMP_FRAMES=1` and the engine also writes
+`<dump>-frames.csv`, one row (`t_ms,frame,ms`) per presented frame:
+
+- the present thread only appends a `u32` to a buffer; the buffer is drained
+to disk once a second, so a present never waits on I/O;
+- the summary dump's `capture_us` and `captured_frames` columns carry the
+  capture's own cost, and `victory-bench dump --frames` prints it;
+- the parser reports mean FPS, 1 % and 0.1 % lows (the mean of the slowest
+  1 %/0.1 % of frames), p50/p95/p99/p99.9, the worst frame, and how many gaps
+  longer than twice the median the clock shows.
+
+```powershell
+victory-bench dump D:\bench\run.csv --frames D:\bench\run-frames.csv --json
+```
 
 ## Producing a gameplay comparison table
 
@@ -62,6 +88,9 @@ need the title's own data files and a display session.
 | `victory-bench watch` over `victory reference` | 0.132 s, 7 samples, private mean 64 MiB / peak 130 MiB, 70.9 % of one core | 2026-11-29 |
 | `victory-bench alloc --rounds 7` | mimalloc 7.4× / 12.0× / 19.7× faster than the process heap (table below) | 2026-11-29 |
 | Cache budget on 40 × 5 MiB files | 200 MiB → 50 MiB, 30 entries and 150 MiB removed, under budget, 128 ms | 2026-11-29 |
+| Per-frame capture | parser figures unit-tested (steady 30, 1 % low of a known spike, gap counting); engine path compiles, no title run yet | 2026-11-29 |
+| PDH counters on this machine | present and returning values (`\GPU Engine(*)`, `\GPU Process Memory(*)`, e.g. 117 MB and 245 MB local usage) | 2026-11-29 |
+| NVML on this machine (RTX 4070) | reported 38 °C and 13.2 W while idle, no admin rights | 2026-11-29 |
 | `victory-gpu` library tests | see the test log in the final report | 2026-11-29 |
 | `victory-mem`, `victory-perf`, `victory-pipeline`, `victory-core` tests | 26 + 29 + 14 + 2 passed | 2026-11-29 |
 | Shader-cache budget | policy and tests; no title run, so no eviction volume yet | 2026-11-29 |

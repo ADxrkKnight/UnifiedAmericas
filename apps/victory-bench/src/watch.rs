@@ -2,9 +2,9 @@
 //!
 //! What is read: the child's wall time, its private bytes and working set
 //! (`victory_mem::sample_process`), and its CPU time from `GetProcessTimes`.
-//! What is not: GPU utilisation, VRAM, temperatures and power. Those need
-//! performance counters or vendor APIs, and no figure is printed for them
-//! rather than a guess.
+//! With `--gpu`, also the card through [`crate::gpu`]: PDH for the process's
+//! 3D utilisation and local VRAM, NVML for temperature and power. A metric
+//! that is unavailable is printed as unavailable, never as zero.
 //!
 //! A title that relaunches itself starts a *new* process, which this tool
 //! does not follow: the run it watches is the one it started.
@@ -66,6 +66,10 @@ struct Watched {
     cpu_percent: Option<f64>,
     /// The share of one core.
     cpu_percent_of_core: Option<f64>,
+    /// The card, when `--gpu` asked for it.
+    gpu: Option<crate::gpu::Totals>,
+    /// Which GPU sources opened, for the report's header.
+    gpu_sources: String,
 }
 
 impl Watched {
@@ -79,7 +83,7 @@ impl Watched {
 }
 
 /// Starts `program`, samples it, and reports what was measured.
-pub fn run(program: &[String], interval_ms: u64, json: bool) -> Result<()> {
+pub fn run(program: &[String], interval_ms: u64, json: bool, gpu_metrics: bool) -> Result<()> {
     let Some((exe, args)) = program.split_first() else {
         bail!("no program given: victory-bench watch -- <program> [args]");
     };
@@ -92,6 +96,12 @@ pub fn run(program: &[String], interval_ms: u64, json: bool) -> Result<()> {
     let pid = child.id();
     let interval = Duration::from_millis(interval_ms.max(10));
     let cpu_start = cpu_ticks(pid);
+    let mut monitor = gpu_metrics.then(|| crate::gpu::Monitor::open(pid));
+    let gpu_sources = monitor
+        .as_ref()
+        .map(crate::gpu::Monitor::sources)
+        .unwrap_or_default();
+    let mut gpu_totals = crate::gpu::Totals::default();
 
     let mut private_peak = 0u64;
     let mut private_sum = 0u64;
@@ -112,6 +122,9 @@ pub fn run(program: &[String], interval_ms: u64, json: bool) -> Result<()> {
         }
         if let Some(ticks) = cpu_ticks(pid) {
             cpu_last = Some(ticks);
+        }
+        if let Some(monitor) = monitor.as_mut() {
+            gpu_totals.add(monitor.sample());
         }
         match child.try_wait() {
             Ok(Some(status)) => break status.code(),
@@ -138,6 +151,8 @@ pub fn run(program: &[String], interval_ms: u64, json: bool) -> Result<()> {
         working_set_sum,
         cpu_percent: cpu_percent_of_core.map(|share| share / cores),
         cpu_percent_of_core,
+        gpu: gpu_metrics.then_some(gpu_totals),
+        gpu_sources,
     };
 
     if json {
@@ -175,7 +190,45 @@ fn print_table(w: &Watched) {
         ),
         None => println!("cpu            not measured (the process had gone when it was read)"),
     }
-    println!("gpu, vram, temperature and power: not measured by this tool");
+    match &w.gpu {
+        None => println!("gpu            not asked for (--gpu)"),
+        Some(t) => {
+            println!("gpu sources    {}", w.gpu_sources);
+            println!(
+                "gpu samples    {} ({} with no reading)",
+                t.samples, t.missing
+            );
+            match t.utilisation_mean() {
+                Some(mean) => println!(
+                    "gpu 3d busy    mean {:.1} %, peak {:.1} %",
+                    mean, t.utilisation_peak
+                ),
+                None => println!("gpu 3d busy    unavailable"),
+            }
+            match t.vram_mean() {
+                Some(mean) => println!(
+                    "local vram     mean {:.0} MiB, peak {} MiB",
+                    mean / (1024.0 * 1024.0),
+                    t.vram_peak >> 20
+                ),
+                None => println!("local vram     unavailable"),
+            }
+            match t.temperature_mean() {
+                Some(mean) => println!(
+                    "gpu temp       mean {:.1} C, peak {} C",
+                    mean, t.temperature_peak
+                ),
+                None => println!("gpu temp       unavailable"),
+            }
+            match t.power_mean() {
+                Some(mean) => println!(
+                    "gpu power      mean {:.1} W, peak {:.1} W",
+                    mean, t.power_peak
+                ),
+                None => println!("gpu power      unavailable"),
+            }
+        }
+    }
 }
 
 fn print_json(w: &Watched) {
@@ -205,8 +258,46 @@ fn print_json(w: &Watched) {
             println!("  \"cpu_percent_of_core\": null,");
         }
     }
-    println!("  \"gpu_percent\": null,");
-    println!("  \"vram_bytes\": null");
+    match &w.gpu {
+        None => {
+            println!("  \"gpu_percent\": null,");
+            println!("  \"vram_bytes\": null,");
+            println!("  \"gpu_temperature_c\": null,");
+            println!("  \"gpu_power_w\": null,");
+            println!("  \"gpu_samples\": null,");
+            println!("  \"gpu_missing_samples\": null");
+        }
+        Some(t) => {
+            let number =
+                |v: Option<f64>| v.map_or_else(|| "null".to_owned(), |v| format!("{v:.3}"));
+            println!("  \"gpu_percent\": {},", number(t.utilisation_mean()));
+            println!(
+                "  \"vram_bytes\": {},",
+                t.vram_mean()
+                    .map_or_else(|| "null".to_owned(), |v| format!("{v:.0}"))
+            );
+            println!(
+                "  \"vram_peak_bytes\": {},",
+                if t.vram_samples > 0 {
+                    t.vram_peak.to_string()
+                } else {
+                    "null".to_owned()
+                }
+            );
+            println!("  \"gpu_temperature_c\": {},", number(t.temperature_mean()));
+            println!(
+                "  \"gpu_temperature_peak_c\": {},",
+                if t.temperature_samples > 0 {
+                    t.temperature_peak.to_string()
+                } else {
+                    "null".to_owned()
+                }
+            );
+            println!("  \"gpu_power_w\": {},", number(t.power_mean()));
+            println!("  \"gpu_samples\": {},", t.samples);
+            println!("  \"gpu_missing_samples\": {}", t.missing);
+        }
+    }
     println!("}}");
 }
 
@@ -234,11 +325,11 @@ mod tests {
     #[test]
     fn a_program_that_is_not_there_is_an_error() {
         let program = vec!["definitely-not-a-program-victory".to_string()];
-        assert!(run(&program, 10, false).is_err());
+        assert!(run(&program, 10, false, false).is_err());
     }
 
     #[test]
     fn an_empty_program_is_refused() {
-        assert!(run(&[], 10, false).is_err());
+        assert!(run(&[], 10, false, false).is_err());
     }
 }

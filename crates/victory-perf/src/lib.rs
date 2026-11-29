@@ -14,6 +14,7 @@
 
 pub mod budget;
 pub mod dump;
+pub mod frames;
 pub mod stats;
 
 pub use budget::{Figures, FrameBudget, Verdict};

@@ -43,6 +43,37 @@ static MAX_US: AtomicU64 = AtomicU64::new(0);
 static SUM_US: AtomicU64 = AtomicU64::new(0);
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Every presented frame's duration in microseconds, when
+/// `VICTORY_FRAMETIME_DUMP_FRAMES=1`: appended here by the present thread and
+/// drained into `<dump>-frames.csv` once per summary interval, so a present
+/// never waits on the disk. One interval's frames is a few dozen entries.
+static FRAMES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// How many frames have been written to the per-frame file, so each row can
+/// carry its own number.
+static FRAMES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds `tick` spent on the per-frame record and how many frames it
+/// recorded: the capture's own cost, reported with the run.
+static CAPTURE_NS: AtomicU64 = AtomicU64::new(0);
+static CAPTURED: AtomicU64 = AtomicU64::new(0);
+static FRAMES_WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether every frame is written (`VICTORY_FRAMETIME_DUMP_FRAMES=1`). The
+/// summary dump is still written: this adds to it, it does not replace it.
+fn frames_wanted() -> bool {
+    *FRAMES_WANTED
+        .get_or_init(|| std::env::var_os("VICTORY_FRAMETIME_DUMP_FRAMES").is_some_and(|v| v == "1"))
+}
+
+/// The per-frame file beside the summary file: `frametime.csv` becomes
+/// `frametime-frames.csv`.
+fn frames_path(path: &std::path::Path) -> PathBuf {
+    let stem = path.file_stem().map_or_else(
+        || "victory-frametime".into(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    path.with_file_name(format!("{stem}-frames.csv"))
+}
+
 fn enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let Some(value) = std::env::var_os("VICTORY_FRAMETIME_DUMP") else {
@@ -98,7 +129,12 @@ cpu_prepare_ms,gpu_ms,gpu_pct,copies_ms,copies_mb,textures_ms,textures_mb,\
 copyback_ms,copyback_mb,draws,dropped,making,indirect,heap_passes,heap_ms,\
 texture_refresh_ms,card_passes,card_compares,card_sent_mb,card_ranges,\
 card_pieces,card_fetched,card_fetched_mb,card_waits,card_wait_ms,\
-twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct\n";
+twins_into_depth,twins_into_colour,depth_planes,ram_mb,cpu_pct,\
+capture_us,captured_frames\n";
+
+/// Header of the per-frame file (`VICTORY_FRAMETIME_DUMP_FRAMES=1`): one row
+/// per presented frame, not per interval.
+const FRAMES_HEADER: &str = "t_ms,frame,ms\n";
 
 /// The `#` block a dump starts with: the machine and the switches, so a file
 /// from another PC can be compared and reproduced. `pandas.read_csv(...,
@@ -356,6 +392,21 @@ pub(crate) fn tick() {
             }
         }
         COUNT.fetch_add(1, Ordering::Relaxed);
+        if frames_wanted() {
+            // The lock is uncontended except once a second, when the writer
+            // drains it; the push is what the capture costs, and it is
+            // measured so the report can state it.
+            let started = Instant::now();
+            FRAMES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(u32::try_from(micros).unwrap_or(u32::MAX));
+            CAPTURE_NS.fetch_add(
+                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+            CAPTURED.fetch_add(1, Ordering::Relaxed);
+        }
     }
     *last = Some(now);
 }
@@ -412,7 +463,13 @@ pub(crate) struct Row {
     pub cpu_pct: Option<f64>,
 }
 
-fn write_row(out: &mut impl Write, t_ms: u128, r: &Row) -> std::io::Result<()> {
+fn write_row(
+    out: &mut impl Write,
+    t_ms: u128,
+    r: &Row,
+    capture_us: f64,
+    captured: u64,
+) -> std::io::Result<()> {
     writeln!(
         out,
         "{t_ms},{frame},{frames:.3},{fps:.3},{ms:.3},{max:.3},{avg:.3},\
@@ -422,7 +479,7 @@ fn write_row(out: &mut impl Write, t_ms: u128, r: &Row) -> std::io::Result<()> {
          {texture_refresh_ms:.3},{card_passes:.3},{card_compares:.3},{card_sent_mb:.3},\
          {card_ranges:.3},{card_pieces:.3},{card_fetched:.3},{card_fetched_mb:.3},\
          {card_waits:.3},{card_wait_ms:.3},{twins_into_depth:.3},{twins_into_colour:.3},\
-         {depth_planes:.3},{ram_mb:.3},{cpu_pct}",
+         {depth_planes:.3},{ram_mb:.3},{cpu_pct},{capture_us:.3},{captured}",
         frame = r.frame,
         frames = r.frames,
         fps = r.fps,
@@ -459,7 +516,70 @@ fn write_row(out: &mut impl Write, t_ms: u128, r: &Row) -> std::io::Result<()> {
         depth_planes = r.depth_planes,
         ram_mb = r.ram_mb,
         cpu_pct = r.cpu_pct.map_or_else(String::new, |v| format!("{v:.3}")),
+        capture_us = capture_us,
+        captured = captured,
     )
+}
+
+/// The per-frame file, opened once, with its header written.
+static FRAMES_FILE: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+
+fn frames_file() -> Option<&'static Mutex<std::fs::File>> {
+    FRAMES_FILE
+        .get_or_init(|| {
+            let path = PATH.get().and_then(Option::as_ref)?;
+            let path = frames_path(path);
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let _ = file.write_all(metadata().as_bytes());
+                    let _ = file.write_all(FRAMES_HEADER.as_bytes());
+                    let _ = file.flush();
+                    tracing::info!(path = %path.display(), "per-frame dump");
+                    Some(Mutex::new(file))
+                }
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "no per-frame dump");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Writes the frames recorded since the last call, oldest first. `now_ms` is
+/// the present time of the newest one; each earlier frame is placed by
+/// subtracting its own duration, so the column increases down the file.
+fn drain_frames(now_ms: u128) {
+    if !frames_wanted() {
+        return;
+    }
+    let Some(out) = frames_file() else {
+        return;
+    };
+    let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if frames.is_empty() {
+        return;
+    }
+    let mut text = String::with_capacity(frames.len() * 32);
+    let mut at = now_ms;
+    for &micros in frames.iter().rev() {
+        let number = FRAMES_WRITTEN.fetch_add(1, Ordering::Relaxed);
+        text.push_str(&format!(
+            "{at},{number},{:.3}\n",
+            f64::from(micros) / 1000.0
+        ));
+        at = at.saturating_sub(u128::from(micros) / 1000);
+    }
+    frames.clear();
+    drop(frames);
+    let mut file = out.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = file.write_all(text.as_bytes());
+    let _ = file.flush();
 }
 
 /// Appends `r` when the dump is on.
@@ -470,9 +590,16 @@ pub(crate) fn record(r: &Row) {
     let t_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
-    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = write_row(&mut *file, t_ms, r);
-    let _ = file.flush();
+    // The capture's own cost and count, for this interval. Swapped, so each
+    // interval reports its own and the sum is never double-counted.
+    let capture_ns = CAPTURE_NS.swap(0, Ordering::Relaxed);
+    let captured = CAPTURED.swap(0, Ordering::Relaxed);
+    {
+        let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = write_row(&mut *file, t_ms, r, capture_ns as f64 / 1000.0, captured);
+        let _ = file.flush();
+    }
+    drain_frames(t_ms);
 }
 
 #[cfg(test)]
@@ -492,6 +619,18 @@ mod tests {
         let (max_big, avg_big, count_big) = summarize_interval(u64::MAX, u64::MAX, 10);
         assert_eq!(count_big, 10);
         assert!(max_big.is_finite() && avg_big.is_finite() && max_big >= avg_big);
+    }
+
+    #[test]
+    fn the_per_frame_file_sits_beside_the_summary() {
+        assert_eq!(
+            frames_path(std::path::Path::new("C:\\bench\\frametime.csv")),
+            std::path::PathBuf::from("C:\\bench\\frametime-frames.csv")
+        );
+        assert_eq!(
+            frames_path(std::path::Path::new("run")),
+            std::path::PathBuf::from("run-frames.csv")
+        );
     }
 
     #[test]
@@ -517,7 +656,7 @@ mod tests {
     fn csv_row_matches_header_column_count() {
         let header_cols = HEADER.trim_end().split(',').count();
         let mut buf = Vec::new();
-        write_row(&mut buf, 123_456, &Row::default()).unwrap();
+        write_row(&mut buf, 123_456, &Row::default(), 0.0, 0).unwrap();
         let line = String::from_utf8(buf).unwrap();
         let row_cols = line.trim_end().split(',').count();
         assert_eq!(row_cols, header_cols);
@@ -531,7 +670,7 @@ mod tests {
             ram_mb: 1.5,
             ..Row::default()
         };
-        write_row(&mut buf, 1, &row).unwrap();
+        write_row(&mut buf, 1, &row, 0.0, 0).unwrap();
         let line = String::from_utf8(buf).unwrap();
         let cells: Vec<&str> = line.trim_end().split(',').collect();
         let cpu = HEADER
@@ -549,6 +688,8 @@ mod tests {
                 cpu_pct: Some(12.5),
                 ..Row::default()
             },
+            0.0,
+            0,
         )
         .unwrap();
         let line = String::from_utf8(buf).unwrap();

@@ -20,6 +20,15 @@ and HotScarlett, and measurement tooling.
 - `victory-bench`: `dump` (judge a frametime CSV), `cache` (measure and prune
   a cache directory), `watch` (sample a running process's memory and CPU),
   `alloc` (mimalloc against the process heap on fixed patterns).
+- Per-frame frametime capture: `VICTORY_FRAMETIME_DUMP_FRAMES=1` writes
+  `<dump>-frames.csv`, one row per presented frame, buffered and drained once
+  a second so a present never waits on disk; the summary dump gains
+  `capture_us` and `captured_frames`. `victory-bench dump --frames` reports
+  mean FPS, 1 % and 0.1 % lows, p50/p95/p99/p99.9, the worst frame, clock gaps
+  and the capture's own cost per frame.
+- `victory-bench watch --gpu`: PDH for the process's 3D utilisation and local
+  VRAM, NVML for GPU temperature and board power. No administrator rights and
+  nothing installed; an unavailable metric is reported as unavailable.
 - `victory reference <exe>`: checks a title build against the frame-rate patch
   site by site, read-only, and exits non-zero when a site does not match.
 - `shader_cache::key()`: a short translation key, so precompilation is skipped

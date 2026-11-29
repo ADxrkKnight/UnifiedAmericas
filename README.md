@@ -93,6 +93,7 @@ Paths and switches are environment variables, read before use:
 | `VICTORY_SHADER_CACHE_MAX_MB` | shader-cache byte budget; `0` disables the cap (default 4096) |
 | `VICTORY_ALLOCATOR` | `system` uses the process heap instead of mimalloc |
 | `VICTORY_FRAMETIME_DUMP` | write a CSV per summary interval |
+| `VICTORY_FRAMETIME_DUMP_FRAMES` | `1` also writes `<dump>-frames.csv`, one row per frame (true 1 % lows) |
 | `VICTORY_CACHE_DIR`, `VICTORY_DATA_DIR` | cache and saves (must be outside the source tree) |
 | `VICTORY_ALLOW_DERIVED_IN_TREE` | `1` allows an in-tree test environment (see [benchmarking](docs/benchmarking.md)) |
 
