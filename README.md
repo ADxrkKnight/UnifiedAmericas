@@ -17,7 +17,7 @@ No game files, keys or vendor binaries are in this repository. See the
 
 | Area | Change | Verified by |
 |---|---|---|
-| Allocator | mimalloc for our own Rust allocations, `VICTORY_ALLOCATOR=system` opts out (ported from Foxhound) | builds and passes the suite in both modes |
+| Allocator | mimalloc for our own Rust allocations, `VICTORY_ALLOCATOR=system` opts out (ported from Foxhound) | `victory-bench alloc`: 7.4×–19.7× faster than the process heap on fixed patterns |
 | Shader cache | a byte budget that evicts the oldest entries, at open and every 256 writes, off the frame's thread (`VICTORY_SHADER_CACHE_MAX_MB`, default 4096) | `victory-pipeline` tests |
 | Shader cache key | `shader_cache::key()`: warm only when the translation key changes (from HotScarlett) | unit test |
 | Diagnostics | `victory-bench`: frametime-dump verdict, cache budget, process watch | run against a real process |

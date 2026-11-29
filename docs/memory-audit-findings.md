@@ -86,6 +86,20 @@ place to start a matched run:
 | Live Rust requested bytes | `victory-gpu/src/copystat.rs` (diagnostics builds) |
 | Frametime CSV | `victory-gpu/src/frametime.rs` (`VICTORY_FRAMETIME_DUMP`) |
 
+## What was measured as a consequence
+
+Two of the audit's arguments could be tested here without a title, and were:
+
+| Change | Measurement | Result |
+|---|---|---|
+| mimalloc for our allocations (the audit's "tenth of the samples in the process heap") | `victory-bench alloc --rounds 7`, both allocators, same blocks | 7.37× on 256 B churn, 11.95× on a 64 B–4 KiB mix, 19.69× on 1 MiB blocks |
+| Shader-cache byte budget (the audit's 16 GB of accumulated translations) | `victory-bench cache` on 40 × 5 MiB entries, 50 MiB budget | 200 MiB → 50 MiB, 150 MiB removed, under budget, 128 ms |
+
+Neither is a title-run result, and neither is presented as one: the allocator
+figure is a microbenchmark, and the cache figure is the policy applied to a
+real directory. The numbers are in
+[benchmarking](benchmarking.md#the-allocator-measured).
+
 ## What this means for our implementation
 
 - **RAM:** no leak is confirmed, and no reclamation path was changed on the

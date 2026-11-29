@@ -18,7 +18,8 @@ and HotScarlett, and measurement tooling.
   deviation, frames over a limit), a 30 FPS budget with an explicit verdict,
   and a parser for the engine's frametime dumps.
 - `victory-bench`: `dump` (judge a frametime CSV), `cache` (measure and prune
-  a cache directory), `watch` (sample a running process's memory and CPU).
+  a cache directory), `watch` (sample a running process's memory and CPU),
+  `alloc` (mimalloc against the process heap on fixed patterns).
 - `victory reference <exe>`: checks a title build against the frame-rate patch
   site by site, read-only, and exits non-zero when a site does not match.
 - `shader_cache::key()`: a short translation key, so precompilation is skipped
@@ -60,6 +61,12 @@ and HotScarlett, and measurement tooling.
   against its list lifetimes, unverified here.
 
 ### Measured
+
+- Allocator, `victory-bench alloc --rounds 7`: mimalloc 7.37× faster on 256 B
+  churn, 11.95× on a 64 B–4 KiB mix, 19.69× on 1 MiB blocks, against the
+  process heap. A microbenchmark, not a frame-rate result.
+- Cache budget, 40 × 5 MiB entries with a 50 MiB budget: 200 MiB → 50 MiB,
+  30 entries and 150 MiB removed, under budget, 128 ms.
 
 See `docs/benchmarking.md`. No gameplay FPS, VRAM or GPU figure is claimed:
 none was measured in this tree.

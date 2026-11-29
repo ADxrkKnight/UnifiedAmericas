@@ -70,19 +70,11 @@ struct Watched {
 
 impl Watched {
     fn private_mean(&self) -> u64 {
-        if self.samples == 0 {
-            0
-        } else {
-            self.private_sum / self.samples
-        }
+        self.private_sum.checked_div(self.samples).unwrap_or(0)
     }
 
     fn working_set_mean(&self) -> u64 {
-        if self.samples == 0 {
-            0
-        } else {
-            self.working_set_sum / self.samples
-        }
+        self.working_set_sum.checked_div(self.samples).unwrap_or(0)
     }
 }
 

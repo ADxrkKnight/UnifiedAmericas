@@ -1,6 +1,6 @@
 //! `victory-bench`: measurement, not estimation.
 //!
-//! Three commands, each of which reports figures it read and nothing else:
+//! Four commands, each of which reports figures it read and nothing else:
 //!
 //! - `dump`: a frametime dump written by the engine (`VICTORY_FRAMETIME_DUMP`)
 //!   against the 30 FPS budget: mean, p99, 1 % low, the worst frame, and how
@@ -10,12 +10,15 @@
 //! - `watch`: a program started and sampled while it runs: wall time, average
 //!   and peak private bytes, working set, and CPU time. For a title run this
 //!   is the RAM and CPU column of a benchmark table.
+//! - `alloc`: mimalloc against the process heap on fixed allocation patterns,
+//!   which is the only measurement the allocator port can be judged by here.
 //!
 //! Figures this tool does not read are not printed. GPU utilisation, VRAM,
 //! temperatures and power are not measured here: they need performance
 //! counters or vendor APIs that this tool does not open, and a report must
 //! not guess them.
 
+mod alloc;
 mod watch;
 
 use std::path::PathBuf;
@@ -60,6 +63,15 @@ enum Command {
         #[arg(long)]
         prune: bool,
     },
+    /// Measure mimalloc against the process heap on fixed patterns.
+    Alloc {
+        /// Rounds per pattern; the median round is reported.
+        #[arg(long, default_value_t = 5)]
+        rounds: usize,
+        /// Print the measurements as JSON as well as the table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Start a program and sample it while it runs.
     Watch {
         /// Sampling interval in milliseconds.
@@ -82,6 +94,10 @@ fn main() -> Result<()> {
             budget_mb,
             prune,
         } => cache(&path, budget_mb, prune),
+        Command::Alloc { rounds, json } => {
+            alloc::run(rounds, json);
+            Ok(())
+        }
         Command::Watch {
             interval_ms,
             json,

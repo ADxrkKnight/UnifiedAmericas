@@ -676,6 +676,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "mimalloc",
  "tempfile",
  "victory-mem",
  "victory-perf",

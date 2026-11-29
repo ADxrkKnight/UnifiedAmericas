@@ -11,6 +11,7 @@ of what has been measured.
 | `victory-bench watch -- <program>` | the child process, sampled | wall time, private bytes (mean/peak), working set (mean/peak), CPU share of the machine and of one core |
 | `victory-bench dump <csv>` | a frametime dump written by the engine | mean FPS, mean frame, p99 of interval maxima, 1 % low, worst frame, intervals over 33.33 ms, and the budget verdict |
 | `victory-bench cache <dir> --budget-mb N [--prune]` | a cache directory | entries, bytes, what a prune removed, whether the budget is met |
+| `victory-bench alloc` | both allocators, fixed patterns | ns per allocation, MiB/s, and the system/mimalloc ratio |
 | `victory reference <exe>` | a title executable, read-only | whether the frame-rate patch matches that build, site by site |
 | `VICTORY_FRAMETIME_DUMP=<csv>` | the engine, every present | the per-interval CSV the `dump` command reads |
 
@@ -59,9 +60,45 @@ need the title's own data files and a display session.
 | Engine release build, clean tree | 1 m 03 s (`cargo build --release -p victory`) | 2026-11-29 |
 | `victory reference` on the supplied title build | 3 of 3 frame-rate sites match; data addresses inside the image | 2026-11-29 |
 | `victory-bench watch` over `victory reference` | 0.132 s, 7 samples, private mean 64 MiB / peak 130 MiB, 70.9 % of one core | 2026-11-29 |
+| `victory-bench alloc --rounds 7` | mimalloc 7.4× / 12.0× / 19.7× faster than the process heap (table below) | 2026-11-29 |
+| Cache budget on 40 × 5 MiB files | 200 MiB → 50 MiB, 30 entries and 150 MiB removed, under budget, 128 ms | 2026-11-29 |
 | `victory-gpu` library tests | see the test log in the final report | 2026-11-29 |
 | `victory-mem`, `victory-perf`, `victory-pipeline`, `victory-core` tests | 26 + 29 + 14 + 2 passed | 2026-11-29 |
 | Shader-cache budget | policy and tests; no title run, so no eviction volume yet | 2026-11-29 |
+
+## The allocator, measured
+
+`victory-bench alloc --rounds 7`, release build, Ryzen 7 5800X3D / Windows 11.
+Each block's first and last byte were written, both allocators saw the same
+blocks in the same order, blocks were freed newest-first, and the median of 7
+rounds is shown:
+
+| Pattern | mimalloc ns/op | system ns/op | ratio |
+|---|---:|---:|---:|
+| small churn, 65,536 × 256 B | 7.7 | 56.5 | **7.37×** |
+| submission mix, 16,384 × 64 B–4 KiB | 12.0 | 143.2 | **11.95×** |
+| large blocks, 512 × 1 MiB | 184.0 | 3,623.5 | **19.69×** |
+
+What this does **not** say: that a frame gets 12× faster. A frame's
+allocation time is a fraction of its time, and the title and the graphics
+runtime allocate through their own heaps regardless. The claim this supports
+is the narrower one the audit made — the submitting thread's allocator calls
+are much cheaper — and even that only pays where our code is the one
+allocating.
+
+## The cache budget, measured
+
+Forty 5 MiB files with dates spread across 2020, a 50 MiB budget, the same
+policy the engine applies at open:
+
+```
+entries 40, bytes 200 MiB, budget 50 MiB
+removed 30 entries, 150 MiB; kept 10 entries, 50 MiB
+too new 0; failed 0; under budget yes
+```
+
+The whole prune took 128 ms on an SSD, and the engine runs it on a thread of
+its own, so the frame that opens the cache does not wait for it.
 
 ## Reading a dump honestly
 
