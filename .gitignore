@@ -91,3 +91,6 @@ Thumbs.db
 *.dll.*.bak
 *.exe.*.tmp
 *.dll.*.tmp
+
+# Machine-local benchmark harnesses (paths and data stay outside the tree).
+/bench/
