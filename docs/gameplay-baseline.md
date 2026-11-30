@@ -110,13 +110,18 @@ The source fork's fixed-order fix was ported (`pipeline/samplers.rs`,
 
 * 22 distinct samplers are listed in `<cache>/pipelines/static-samplers.txt`;
 * each process creates them, in that order, before any pipeline;
-* run 1 primed 0 (list was empty) and translated shaders for 99.0 s
-  (max 3,295 ms); run 2 primed 22 and translated for 11.3 s (max 150 ms);
-* `making` fell from 256 to 0 by the end of run 2.
+* run 1 primed 0 (the list was empty); run 2 primed all 22;
+* run 1 translated shaders for 99.0 s (max 3,295 ms); run 2 for 11.3 s
+  (max 150 ms). That fall is the **shader cache warming between the runs**,
+  not evidence that sampler order sped pipeline creation;
+* `making` was 256 at the end of run 1 and 0 at the end of run 2, but run 2
+  started the world 49 s later, so it had more time to drain.
 
-Gameplay FPS did not improve within noise (4.85 vs 5.19). The fix removes a
-large cold-start compilation cost and makes the driver's cache deterministic;
-it does not address the per-frame CPU path above.
+Gameplay FPS did not improve (4.85 vs 5.19). No frame-rate benefit is claimed
+for this change. What is verified is that the list is written and primed and
+that static-sampler pipelines are still created per process, as designed. A
+dedicated A/B (two fresh processes with the list already populated, timing
+`HostPipeline::new` only) is still needed to measure the driver-cache effect.
 
 ## The scene-transition wait
 
