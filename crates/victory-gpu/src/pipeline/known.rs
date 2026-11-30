@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -292,6 +293,7 @@ pub fn keys(dir: &Path) -> Vec<String> {
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
+    h.update(&super::samplers::order());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
@@ -368,6 +370,70 @@ fn parse(
         _ => Some(Box::new(GraphicsState::get(rest)?)),
     };
     Some((shaders, g))
+}
+
+/// Like [`make`], with `threads` threads over one reading of the two files:
+/// the host pipelines are made in parallel and kept, so that the caller can
+/// save the library. Returns the number, milliseconds and whether there is
+/// a host pipeline for every requested number found in the file; a number
+/// the file does not hold is left out (the caller reports it, never drops
+/// it silently).
+pub fn make_many(dir: &Path, which: &[usize], threads: usize) -> Vec<(usize, f64, bool)> {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return Vec::new();
+    };
+    let file = Mutex::new(file);
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut found = HashMap::new();
+    walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            found.insert(n, bytes.to_vec());
+        }
+    });
+    let entries: Vec<(usize, Vec<u8>)> = which
+        .iter()
+        .filter_map(|n| found.remove(n).map(|entry| (*n, entry)))
+        .collect();
+    let next = AtomicUsize::new(0);
+    let done = Mutex::new(Vec::with_capacity(entries.len()));
+    let threads = threads.max(1).min(entries.len().max(1));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((n, entry)) = entries.get(i) else {
+                    break;
+                };
+                let began = std::time::Instant::now();
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                let made = parse(entry, &mut read)
+                    .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                    .is_some();
+                let ms = began.elapsed().as_secs_f64() * 1e3;
+                done.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((*n, ms, made));
+            });
+        }
+    });
+    done.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Saves the host pipeline library now, so that a warm-up that made
+/// pipelines keeps them for the runs that follow.
+pub fn save_library() {
+    super::save_pipeline_cache();
 }
 
 /// Calls `$f` with each number of a graphics state but its input elements',

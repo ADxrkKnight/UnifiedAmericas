@@ -43,7 +43,13 @@ to disk once a second, so a present never waits on I/O;
 
 ```powershell
 victory-bench dump D:\bench\run.csv --frames D:\bench\run-frames.csv --json
+
+# gameplay only: drop every frame before the first interval with 500 draws
+victory-bench dump D:\bench\run.csv --frames D:\bench\run-frames.csv --min-draws 500
 ```
+
+The draw count is the summary's `draws` column. `--min-draws` needs both the
+summary and the per-frame file; it prints the gate frame it chose.
 
 ## Producing a gameplay comparison table
 
@@ -77,9 +83,9 @@ victory-bench cache D:\bench\cache --budget-mb 4096 --prune
 ## What has been measured in this tree
 
 Everything below was run on the development machine (Ryzen 7 5800X3D,
-RTX 4070 12 GB, 32 GB, Windows 11). **No gameplay run was performed**, so no
-FPS, frame-time, VRAM or GPU figure appears anywhere in this repository: those
-need the title's own data files and a display session.
+RTX 4070 12 GB, 32 GB, Windows 11). The first gameplay capture is in
+[docs/gameplay-baseline.md](docs/gameplay-baseline.md); the table below is the
+earlier build/cache/front-end work that preceded it.
 
 | Measurement | Result | Date |
 |---|---|---|

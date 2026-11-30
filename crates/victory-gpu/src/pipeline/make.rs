@@ -85,19 +85,37 @@ fn leave_out() -> &'static [String] {
 /// (9093067d64). `VICTORY_WATER_LIGHT=0` restores the flat-water workaround on wave32.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
 
+/// On a host of 32-lane waves the two programs have no lowering in this tree
+/// ("no wave32 lowering for this wave64 program"), so every draw with them is
+/// dropped either way. Leaving them out up front skips the translation attempt
+/// and says so once, instead of a translation failure on every run.
+/// `VICTORY_WATER_LIGHT=1` still tries them; `=0` takes the workaround without
+/// the note.
 fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    victory_shader::emit::host_settings()[0] == 32
-        && !*ENABLED.get_or_init(|| match std::env::var("VICTORY_WATER_LIGHT").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => ["VICTORY_WATER_TILE_SLOTS", "VICTORY_THREAD_TICKET"]
-                .iter()
-                .all(|name| std::env::var_os(name).is_none_or(|value| value != "0")),
-        })
-        && shaders
-            .iter()
-            .any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
+    if victory_shader::emit::host_settings()[0] != 32 {
+        return false;
+    }
+    static FORCE: OnceLock<Option<bool>> = OnceLock::new();
+    let force = *FORCE.get_or_init(|| match std::env::var("VICTORY_WATER_LIGHT").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    if force == Some(true) {
+        return false;
+    }
+    let named = shaders
+        .iter()
+        .any(|s| WATER_LIGHT.contains(&s.hash.as_str()));
+    if named && force.is_none() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "the water's tiled light needs 64-lane waves and this host has 32; its two passes are left out (VICTORY_WATER_LIGHT=1 tries them anyway)"
+            )
+        });
+    }
+    named
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -198,7 +216,24 @@ impl Pending {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let elapsed = began.elapsed();
+            let ms = elapsed.as_millis() as u64;
+            MAKE_MS.fetch_add(ms, Ordering::Relaxed);
+            MAKE_MAX_MS.fetch_max(ms, Ordering::Relaxed);
+            if made.is_none() {
+                MAKE_FAILED.fetch_add(1, Ordering::Relaxed);
+            }
+            super::library::note_time(&self.key, ms);
+            // A driver compile can hold a D3D12-internal lock that stalls the
+            // presenting thread, so the time and the shaders are logged: a
+            // long frame can then be matched to the compile that caused it.
+            if elapsed >= Duration::from_millis(200) {
+                tracing::info!(
+                    ms = elapsed.as_millis() as u64,
+                    shaders = ?self.shaders,
+                    "a host pipeline took long to make"
+                );
+            }
             made
         });
         notify_done_if_waited();
@@ -297,6 +332,22 @@ fn screen_budget() -> Duration {
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
+}
+
+/// Host pipelines made, their creation time (total and longest), those the
+/// host refused, and those still pending: the preparation line at the end of
+/// a run.
+static MAKE_MS: AtomicU64 = AtomicU64::new(0);
+static MAKE_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static MAKE_FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn totals() -> (u64, u64, u64, u64) {
+    (
+        MAKE_FAILED.load(Ordering::Relaxed),
+        MAKE_MS.load(Ordering::Relaxed),
+        MAKE_MAX_MS.load(Ordering::Relaxed),
+        waiting(),
+    )
 }
 
 /// Pipelines queued and not made yet.
@@ -412,6 +463,20 @@ fn wait(p: &Pending, frame: u64) {
     drop(_waiter);
     let waited = started.elapsed().min(left);
     waiting.end();
+    // Every long wait, not only a screen pass's: a dropped draw is one thing,
+    // a second spent in a first use is what a 1 % low is made of.
+    if waited >= Duration::from_millis(200) {
+        static SAID_WAITS: AtomicU32 = AtomicU32::new(0);
+        if SAID_WAITS.fetch_add(1, Ordering::Relaxed) < 64 {
+            tracing::info!(
+                ms = waited.as_millis() as u64,
+                made = p.made.get().is_some(),
+                frame,
+                shaders = ?p.shaders,
+                "a draw waited for its host pipeline"
+            );
+        }
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

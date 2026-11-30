@@ -85,6 +85,31 @@ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None)
 static KEPT: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Shaders whose translation failed, and the time translation took (total
+/// and the longest single shader), for the end-of-run preparation line.
+static TRANSLATE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRANSLATE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TRANSLATE_MAX_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What preparation did: shader cache hits and misses, failed translations,
+/// translation time, and host pipelines made, loaded, failed or still
+/// pending, with their creation time.
+#[cfg(windows)]
+pub(crate) fn preparation() -> (u64, u64, u64, u64, u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (hits, misses) = crate::shader_cache::counts();
+    let (made, loaded, _missed) = library::counts();
+    let (failed, total_ms, max_ms, pending) = make::totals();
+    (
+        hits,
+        misses,
+        TRANSLATE_FAILED.load(Relaxed),
+        TRANSLATE_MS.load(Relaxed) + total_ms,
+        TRANSLATE_MAX_MS.load(Relaxed).max(max_ms),
+        made + loaded + failed + pending,
+    )
+}
+
 /// What the shader table and the pipeline library keep in memory:
 /// containers and their bytes, translations and their bytes, the bytes of
 /// the library's file (kept whole while the library lives) and what its
@@ -183,10 +208,20 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                let began = std::time::Instant::now();
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container)
                 };
+                {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let ms = began.elapsed().as_millis() as u64;
+                    TRANSLATE_MS.fetch_add(ms, Relaxed);
+                    TRANSLATE_MAX_MS.fetch_max(ms, Relaxed);
+                    if done.is_err() {
+                        TRANSLATE_FAILED.fetch_add(1, Relaxed);
+                    }
+                }
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -902,6 +937,8 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
+pub(crate) mod samplers;
+#[cfg(windows)]
 mod library;
 #[cfg(windows)]
 mod make;
@@ -924,7 +961,20 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    samplers::use_folder(dir.clone());
     library::use_pipeline_cache(dir);
+}
+
+/// Pipelines stored in the library since the last save.
+#[cfg(windows)]
+pub fn library_added() -> u64 {
+    library::added()
+}
+
+/// Host pipelines made, loaded from the library, and missed in it.
+#[cfg(windows)]
+pub fn library_counts() -> (u64, u64, u64) {
+    library::counts()
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
@@ -932,6 +982,23 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 pub fn save_pipeline_cache() {
     library::save(true);
     known::flush();
+    let (hits, misses, shader_failed, translate_ms, translate_max_ms, pipelines) = preparation();
+    let (made, loaded, missed) = library::counts();
+    let (failed, _total_ms, _max_ms, pending) = make::totals();
+    tracing::info!(
+        shader_hits = hits,
+        shader_misses = misses,
+        shader_failed,
+        shader_translate_ms = translate_ms,
+        shader_translate_max_ms = translate_max_ms,
+        pipelines_made = made,
+        pipelines_loaded = loaded,
+        pipelines_load_missed = missed,
+        pipelines_failed = failed,
+        pipelines_pending = pending,
+        pipelines_seen = pipelines,
+        "preparation counters"
+    );
 }
 
 #[cfg(test)]

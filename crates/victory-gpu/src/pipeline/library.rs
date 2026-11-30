@@ -71,6 +71,11 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+/// Pipelines the library was asked for and did not have (or refused): made
+/// instead of loaded. Counted apart from [`MADE`], which also counts the
+/// pipelines made when there is no library at all (a static-sampler
+/// pipeline, or a run without a cache folder).
+pub(crate) static LOAD_MISSED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -78,6 +83,21 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// at most every 20 s).
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines stored since the last save (0 if there is no library).
+pub(crate) fn added() -> u64 {
+    library().map_or(0, |library| library.added.load(Ordering::Relaxed))
+}
+
+/// Host pipelines created, loaded from the library, and missed in it (then
+/// created), for the preparation line at the end of a run.
+pub(crate) fn counts() -> (u64, u64, u64) {
+    (
+        MADE.load(Ordering::Relaxed),
+        LOADED.load(Ordering::Relaxed),
+        LOAD_MISSED.load(Ordering::Relaxed),
+    )
+}
 
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
@@ -684,6 +704,18 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    // A load that found nothing (or a driver that refused it) is the
+    // library's miss: the pipeline is then made and stored under the same
+    // name. Named for the first ones, counted always.
+    LOAD_MISSED.fetch_add(1, Ordering::Relaxed);
+    static MISSES_SAID: AtomicU64 = AtomicU64::new(0);
+    if MISSES_SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+        tracing::info!(
+            name,
+            error = %refused,
+            "host pipeline not loaded from the library; made instead"
+        );
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
@@ -804,6 +836,7 @@ pub(crate) fn save(now: bool) {
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
+            missed = LOAD_MISSED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),

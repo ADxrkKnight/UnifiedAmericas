@@ -57,6 +57,11 @@ enum Command {
         /// when `VICTORY_FRAMETIME_DUMP_FRAMES=1` is set.
         #[arg(long)]
         frames: Option<PathBuf>,
+        /// Only frames from the first interval whose draw count reaches this
+        /// many: a workload gate that leaves menus, loading and cutscenes out
+        /// (`0`: every frame). Needs the summary and the per-frame file.
+        #[arg(long, default_value_t = 0)]
+        min_draws: u64,
     },
     /// Measure a cache directory, and optionally bring it under a budget.
     Cache {
@@ -103,7 +108,8 @@ fn main() -> Result<()> {
             fps,
             json,
             frames,
-        } => dump(&path, fps, json, frames.as_deref()),
+            min_draws,
+        } => dump(&path, fps, json, frames.as_deref(), min_draws),
         Command::Cache {
             path,
             budget_mb,
@@ -129,6 +135,7 @@ fn dump(
     fps: f64,
     json: bool,
     frames_path: Option<&std::path::Path>,
+    min_draws: u64,
 ) -> Result<()> {
     let path_is_frames = path
         .to_string_lossy()
@@ -138,7 +145,7 @@ fn dump(
         // An explicit --frames means `path` is the summary, for the capture's
         // own overhead; a frames path given alone has no summary to read.
         let summary = frames_path.map(|_| path);
-        return frames_report(file, summary, json);
+        return frames_report(file, summary, json, min_draws);
     }
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -212,9 +219,29 @@ fn frames_report(
     file: &std::path::Path,
     summary: Option<&std::path::Path>,
     json: bool,
+    min_draws: u64,
 ) -> Result<()> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let text = if min_draws > 0 {
+        let summary = summary.context(
+            "--min-draws needs the summary CSV too: pass --frames <summary> with the per-frame file",
+        )?;
+        let summary_text = std::fs::read_to_string(summary)
+            .with_context(|| format!("reading {}", summary.display()))?;
+        let first = first_draw_frame(&summary_text, min_draws).with_context(|| {
+            format!(
+                "{} has no interval with {min_draws} draws or more",
+                summary.display()
+            )
+        })?;
+        println!(
+            "gameplay gate  first frame with {min_draws} draws or more: {first} (earlier frames left out)"
+        );
+        only_from_frame(&text, first)
+    } else {
+        text
+    };
     let parsed = Frames::parse(&text).with_context(|| format!("parsing {}", file.display()))?;
     let f = parsed
         .figures()
@@ -289,6 +316,50 @@ fn frames_report(
         );
     }
     Ok(())
+}
+
+/// The frame number of the first summary interval whose `draws` reaches
+/// `min_draws`. The summary's header names its columns.
+fn first_draw_frame(summary: &str, min_draws: u64) -> Option<u64> {
+    let mut lines = summary.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty());
+    let header = lines.next()?;
+    let columns: Vec<&str> = header.split(',').map(str::trim).collect();
+    let frame = columns.iter().position(|c| *c == "frame")?;
+    let draws = columns.iter().position(|c| *c == "draws")?;
+    for line in lines {
+        let cells: Vec<&str> = line.split(',').collect();
+        let drawn: f64 = cells.get(draws)?.trim().parse().ok()?;
+        if drawn >= min_draws as f64 {
+            return cells.get(frame)?.trim().parse().ok();
+        }
+    }
+    None
+}
+
+/// The per-frame dump's comment lines and the rows whose frame (column 1)
+/// is at or after `first`.
+fn only_from_frame(text: &str, first: u64) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if line.starts_with('#') {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        match line.split(',').nth(1).and_then(|f| f.trim().parse::<u64>().ok()) {
+            Some(frame) if frame < first => {}
+            Some(_) => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            // A header or a note: kept, the parser needs it.
+            None => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
 }
 
 /// Measures (and optionally prunes) a cache directory.

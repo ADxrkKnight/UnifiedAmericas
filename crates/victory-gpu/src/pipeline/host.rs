@@ -490,6 +490,20 @@ impl HostPipeline {
         }
         let host = host()?;
 
+        // The driver's static-sampler table gets the places of the cache's
+        // list before this pipeline asks for its own (`samplers`): the same
+        // places in every process, so the driver's cache finds it again.
+        let static_samplers: Vec<victory_shader::emit::StaticSampler> = stages
+            .iter()
+            .flat_map(|(s, _)| {
+                s.translated()
+                    .map(|t| t.host.static_samplers.iter().copied())
+                    .into_iter()
+                    .flatten()
+            })
+            .collect();
+        super::samplers::know(&static_samplers);
+
         let aniso_point_mip_supported = crate::sampler::aniso_point_mip(&host.device);
 
         // The root signature the translated shaders' bindings define.

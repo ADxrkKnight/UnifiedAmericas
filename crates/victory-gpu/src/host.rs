@@ -1041,10 +1041,15 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// The host GPU if it is made already: unlike [`host`], never makes it.
+pub(crate) fn host_made() -> Option<&'static Host> {
+    HOST.get()?.as_ref()
+}
+
 /// The host GPU if it is made already.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
-    HOST.get()?.as_ref()
+    host_made()
 }
 
 /// The host GPU, created on first use; `None` without one (a run then
@@ -1214,6 +1219,9 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         tracing::info!("host D3D12 device ready");
+        // Before any pipeline: static samplers in one order in every process,
+        // so the driver's own cache finds them again.
+        crate::pipeline::samplers::prime(&device);
         crate::upload::reserve_early();
         Ok(Host {
             device,

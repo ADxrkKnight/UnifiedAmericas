@@ -102,15 +102,25 @@ default; the last variable is the explicit opt-in for an isolated test setup.
 
 ## Performance status
 
-**No gameplay benchmark has been run in this tree**, so no FPS, VRAM or GPU
-figures are published here. What was measured is listed in
-[docs/benchmarking.md](docs/benchmarking.md): build times, test results, the
-reference check, and a real process watch. Anything else would be invented.
+Genuine gameplay has now been captured with the user-supplied save: the saved
+story scene loads through the Legal Notices, tutorial and account-picker route,
+and `victory-bench dump --min-draws 500` gates out everything before the first
+500-draw frame. The measured baseline is **4.85–5.19 FPS, p50 185–203 ms** on the
+development machine; the GPU is not saturated
+(37.6 % mean) and the submitting thread spends its time in list preparation,
+snapshot copies and waits for GPU flights. **30 FPS is not met.**
+
+Details, the exact input route, the save layout, the 590 static-sampler
+pipelines and the fixed-order sampler fix are in
+[docs/gameplay-baseline.md](docs/gameplay-baseline.md). Build times, test
+results, cache measurements and the older front-end measurements remain in
+[docs/benchmarking.md](docs/benchmarking.md).
 
 ## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Benchmarking](docs/benchmarking.md)
+- [Genuine gameplay baseline](docs/gameplay-baseline.md)
 - [Memory management](docs/memory-management.md)
 - [Memory-audit findings and what applies here](docs/memory-audit-findings.md)
 - [Shader management](docs/shader-management.md)
@@ -120,16 +130,18 @@ reference check, and a real process watch. Anything else would be invented.
 
 ## Known limitations
 
-- No gameplay run has been performed here; all FPS/VRAM/GPU claims are absent
-  rather than estimated.
+- Gameplay is measured from one save and one scene. A longer movement route,
+  more scenes and the 1 %/0.1 % lows without the first post-load frames are
+  still outstanding.
 - Foxhound's Streamline / DLSS Frame Generation and texture-block packing were
   **not** merged: they depend on that fork's divergent `host`/`queue`/`pool`
   internals, and merging them blind would regress this tree. Reasons are in
   [docs/upstream-integration.md](docs/upstream-integration.md).
 - HotScarlett's RAM trims (`VICTORY_ALLOCATOR_TRIM`, `VICTORY_BUDGET_PACK`) were
   not merged for the same reason.
-- `victory-bench` measures RAM, CPU and wall time; GPU utilisation, VRAM,
-  temperature and power are not measured.
+- `victory-bench watch --gpu` measures GPU utilisation, local VRAM,
+  temperature and power through PDH/NVML; its summary is in the gameplay
+  baseline document.
 - The memory audits found no confirmed leak; this tree changes no reclamation
   path on the strength of one.
 
