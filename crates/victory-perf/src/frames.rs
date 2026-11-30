@@ -94,6 +94,11 @@ pub struct FrameFigures {
     pub gaps: usize,
     /// The longest such gap, in milliseconds (0 when there was none).
     pub longest_gap_ms: f64,
+    /// Rows whose timestamp is earlier than the row before: the file's cases
+    /// of a clock (or a dump) that is not in time order. No gap is counted
+    /// across one, so a file written newest-first cannot report a stall that
+    /// never happened.
+    pub out_of_order: usize,
 }
 
 impl Frames {
@@ -209,17 +214,31 @@ impl Frames {
         // Gaps: a jump between rows past twice the median frame. A row's own
         // duration is included in the jump, so the threshold is generous.
         let median = at(0.5);
+        // A backwards timestamp means the rows are not in time order, and
+        // then no gap between any two of them can be believed: report the
+        // ordering defect instead of stalling the run with a figure made up
+        // of interval boundaries.
+        let out_of_order = self
+            .rows
+            .windows(2)
+            .filter(|pair| {
+                let (a, b) = (pair[0], pair[1]);
+                a.t_ms != 0 && b.t_ms != 0 && b.t_ms < a.t_ms
+            })
+            .count();
         let mut gaps = 0;
         let mut longest = 0.0f64;
-        for pair in self.rows.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            if b.t_ms == 0 || a.t_ms == 0 || b.t_ms < a.t_ms {
-                continue;
-            }
-            let gap = (b.t_ms - a.t_ms) as f64;
-            if gap > 2.0 * median {
-                gaps += 1;
-                longest = longest.max(gap);
+        if out_of_order == 0 {
+            for pair in self.rows.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if b.t_ms == 0 || a.t_ms == 0 {
+                    continue;
+                }
+                let gap = (b.t_ms - a.t_ms) as f64;
+                if gap > 2.0 * median {
+                    gaps += 1;
+                    longest = longest.max(gap);
+                }
             }
         }
 
@@ -247,6 +266,7 @@ impl Frames {
             },
             gaps,
             longest_gap_ms: longest,
+            out_of_order,
         })
     }
 }
@@ -334,6 +354,18 @@ mod tests {
         let f = Frames::parse(&dump(&rows)).unwrap().figures().unwrap();
         assert_eq!(f.gaps, 1);
         assert!((f.longest_gap_ms - 500.0).abs() < 1e-9);
+        assert_eq!(f.out_of_order, 0);
+    }
+
+    #[test]
+    fn a_file_written_newest_first_reports_its_order_not_false_gaps() {
+        // What the engine wrote before the drain wrote rows oldest first: each
+        // second's rows descended, then the next second began above them.
+        let rows = [(1000u64, 33.0), (967, 33.0), (934, 33.0), (2000, 33.0)];
+        let f = Frames::parse(&dump(&rows)).unwrap().figures().unwrap();
+        assert_eq!(f.out_of_order, 2);
+        assert_eq!(f.gaps, 0);
+        assert_eq!(f.longest_gap_ms, 0.0);
     }
 
     #[test]

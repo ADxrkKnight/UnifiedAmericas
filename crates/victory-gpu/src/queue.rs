@@ -985,6 +985,26 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            // The same figures the end-of-run line carries, while a benchmark
+            // that ends the process with a kill can still read them: shader
+            // hits, misses and failures, translation time, and host pipelines
+            // made, loaded, failed or pending.
+            let (hits, misses, failed, translate_ms, translate_max_ms, pipelines) =
+                crate::pipeline::preparation();
+            let (made, loaded, load_missed) = crate::pipeline::library_counts();
+            tracing::info!(
+                hits,
+                misses,
+                failed,
+                translate_ms,
+                translate_max_ms,
+                pipelines,
+                pipelines_made = made,
+                pipelines_loaded = loaded,
+                pipelines_load_missed = load_missed,
+                making = crate::pipeline::making(),
+                "preparation counters"
+            );
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();

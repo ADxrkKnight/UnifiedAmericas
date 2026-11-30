@@ -129,6 +129,19 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
         let lower = Lower::new(parts, &bad);
         if matches!(parts.native.io, StageIo::Cs(_)) && lower.s.lds_dwords > MAX_COMPUTE_LDS_DWORDS
         {
+            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                let declared = match parts.native.io {
+                    StageIo::Cs(cs) => cs.lds_bytes(),
+                    _ => 0,
+                };
+                eprintln!(
+                    "LDS-OVER total_dwords={} max_dwords={} declared_bytes={} added_bytes={}",
+                    lower.s.lds_dwords,
+                    MAX_COMPUTE_LDS_DWORDS,
+                    declared,
+                    lower.s.lds_dwords.saturating_mul(4).saturating_sub(declared)
+                );
+            }
             return Err(ShaderError::Unsupported {
                 offset: 0,
                 what: "compute LDS and wave exchange exceed D3D12's 32 KiB limit",

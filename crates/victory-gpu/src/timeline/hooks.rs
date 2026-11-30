@@ -112,7 +112,14 @@ fn released(name: &'static str, object: Handle) {
 wrapped! {
     0 WaitForSingleObject(object: Handle, ms: u32) -> u32 => |real: unsafe extern "system" fn(Handle, u32) -> u32| {
         // SAFETY: the caller's own call (so below).
-        wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) })
+        let result = wait("WaitForSingleObject", object as u64, || unsafe { real(object, ms) });
+        // A title wait that may block for a long time: the timeout it asked
+        // for and what it got tell a deadline (WAIT_TIMEOUT, 0x102) from an
+        // event signalled late (WAIT_OBJECT_0, 0).
+        if ms == u32::MAX || ms >= 500 {
+            tracing::info!(object = ?object, ms, result, "WaitForSingleObject asked to wait long");
+        }
+        result
     };
     1 WaitForSingleObjectEx(object: Handle, ms: u32, alertable: i32) -> u32 => |real: unsafe extern "system" fn(Handle, u32, i32) -> u32| {
         wait("WaitForSingleObjectEx", object as u64, || unsafe { real(object, ms, alertable) })

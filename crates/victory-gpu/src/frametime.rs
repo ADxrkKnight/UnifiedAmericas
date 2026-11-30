@@ -551,9 +551,33 @@ fn frames_file() -> Option<&'static Mutex<std::fs::File>> {
         .as_ref()
 }
 
-/// Writes the frames recorded since the last call, oldest first. `now_ms` is
-/// the present time of the newest one; each earlier frame is placed by
-/// subtracting its own duration, so the column increases down the file.
+/// The rows of one drain, oldest first. `now_ms` is the present time of the
+/// newest frame; each earlier frame is placed by subtracting the durations of
+/// the frames after it, so `t_ms` increases down the file and from one drain
+/// to the next. (Writing the rows newest first put the column in descending
+/// order inside every interval, and the jump back out to the next interval
+/// then read as a gap of a whole second.)
+fn frame_rows(now_ms: u128, frames: &[u32], first: u64) -> String {
+    let mut lines = Vec::with_capacity(frames.len());
+    let mut at = now_ms;
+    for (index, &micros) in frames.iter().enumerate().rev() {
+        lines.push(format!(
+            "{at},{},{:.3}",
+            first + index as u64,
+            f64::from(micros) / 1000.0
+        ));
+        at = at.saturating_sub(u128::from(micros) / 1000);
+    }
+    lines.reverse();
+    let mut text = String::with_capacity(frames.len() * 32);
+    for line in lines {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+/// Writes the frames recorded since the last call, oldest first.
 fn drain_frames(now_ms: u128) {
     if !frames_wanted() {
         return;
@@ -565,16 +589,9 @@ fn drain_frames(now_ms: u128) {
     if frames.is_empty() {
         return;
     }
-    let mut text = String::with_capacity(frames.len() * 32);
-    let mut at = now_ms;
-    for &micros in frames.iter().rev() {
-        let number = FRAMES_WRITTEN.fetch_add(1, Ordering::Relaxed);
-        text.push_str(&format!(
-            "{at},{number},{:.3}\n",
-            f64::from(micros) / 1000.0
-        ));
-        at = at.saturating_sub(u128::from(micros) / 1000);
-    }
+    let first = FRAMES_WRITTEN.load(Ordering::Relaxed);
+    let text = frame_rows(now_ms, &frames, first);
+    FRAMES_WRITTEN.fetch_add(frames.len() as u64, Ordering::Relaxed);
     frames.clear();
     drop(frames);
     let mut file = out.lock().unwrap_or_else(|e| e.into_inner());
@@ -631,6 +648,26 @@ mod tests {
             frames_path(std::path::Path::new("run")),
             std::path::PathBuf::from("run-frames.csv")
         );
+    }
+
+    #[test]
+    fn per_frame_rows_run_forward_in_time() {
+        // Three frames, newest presented at 1000 ms: oldest at 934, then 967,
+        // then 1000; numbers count up from the first row already written.
+        let text = frame_rows(1000, &[33_000, 33_000, 33_000], 7);
+        let rows: Vec<(u64, u64, f64)> = text
+            .lines()
+            .map(|line| {
+                let cells: Vec<&str> = line.split(',').collect();
+                (
+                    cells[0].parse().unwrap(),
+                    cells[1].parse().unwrap(),
+                    cells[2].parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(rows, [(934, 7, 33.0), (967, 8, 33.0), (1000, 9, 33.0)]);
+        assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]

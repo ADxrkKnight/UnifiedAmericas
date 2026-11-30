@@ -143,6 +143,17 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Keep them: make them in this process and save the host pipeline
+        /// library after every batch (a batch is written down as made only
+        /// once the library has it).
+        #[arg(long)]
+        save: bool,
+        /// Threads making them at once with --save (default: up to 8).
+        #[arg(long)]
+        threads: Option<usize>,
+        /// Pipelines between saves with --save (default 2000).
+        #[arg(long)]
+        batch: Option<usize>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -277,7 +288,10 @@ fn main() -> Result<()> {
             again,
             used,
             these,
-        } => warm::run(jobs, limit, again, used, these),
+            save,
+            threads,
+            batch,
+        } => warm::run(jobs, limit, again, used, these, save, threads, batch),
         Command::Run {
             exe,
             unimplemented,

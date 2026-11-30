@@ -45,12 +45,147 @@ pub fn run(
     again: bool,
     used: bool,
     these: Option<String>,
+    save: bool,
+    threads: Option<usize>,
+    batch: Option<usize>,
 ) -> Result<()> {
     let dir = folder()?;
+    // Without this the library is an empty one in memory and a save has
+    // nowhere to go: the warm-up would keep nothing.
+    victory_gpu::pipeline::use_pipeline_cache(dir.clone());
     if let Some(these) = these {
         return make(&dir, &these);
     }
+    if save {
+        return save_in_process(&dir, limit, again, used, threads, batch);
+    }
     run_in(&dir, jobs, limit, again, used)
+}
+
+/// Makes the pipelines in this process, `threads` at a time, `batch` of them
+/// between saves, and keeps each batch in the host pipeline library before it
+/// is written down as made. A batch that cannot be saved fails the warm-up:
+/// nothing is silently counted as done without being in the library.
+fn save_in_process(
+    dir: &Path,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    threads: Option<usize>,
+    batch: Option<usize>,
+) -> Result<()> {
+    let began = Instant::now();
+    victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    let fingerprint = known::fingerprint();
+    let done_file = dir.join("warm-done.txt");
+    let bad_file = dir.join("warm-bad.txt");
+    let keys = known::keys(dir);
+    let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
+    let mut done: HashSet<&str> = HashSet::new();
+    for line in listed.lines() {
+        if let Some((of, key)) = line.split_once(' ')
+            && of == fingerprint
+        {
+            done.insert(key);
+        }
+    }
+    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().collect();
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.truncate(limit.unwrap_or(usize::MAX));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let threads = threads.unwrap_or(cores.min(8)).max(1);
+    let batch = batch.unwrap_or(2_000).max(1);
+    let skipped = keys.len() - all.len();
+    println!(
+        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {threads} threads, {batch} a batch; {skipped} skipped (made before, bad, or beyond --limit)",
+        keys.len(),
+        done.len(),
+        bad.len(),
+        all.len()
+    );
+    let done_out = Mutex::new(open_journal(&done_file)?);
+    let bad_out = Mutex::new(open_journal(&bad_file)?);
+    let library = dir.join("host-pipelines.bin");
+    let len = || std::fs::metadata(&library).map_or(0, |m| m.len());
+    let (mut made, mut refused) = (0usize, 0usize);
+    for (index, chunk) in all.chunks(batch).enumerate() {
+        let one = Instant::now();
+        let (_, loaded_before, _) = victory_gpu::pipeline::library_counts();
+        let results = known::make_many(dir, chunk, threads);
+        let (_, loaded_after, _) = victory_gpu::pipeline::library_counts();
+        let mut seen = HashSet::new();
+        let mut made_lines = Vec::new();
+        let mut bad_lines = Vec::new();
+        for (n, ms, there) in &results {
+            seen.insert(*n);
+            if *there {
+                made += 1;
+                made_lines.push(format!("{fingerprint} {}", keys[*n]));
+            } else {
+                refused += 1;
+                bad_lines.push(format!("{} no host pipeline ({ms:.0} ms)", keys[*n]));
+            }
+        }
+        for &n in chunk {
+            if !seen.contains(&n) {
+                refused += 1;
+                bad_lines.push(format!("{} not in known-pipelines.bin", keys[n]));
+            }
+        }
+        if !made_lines.is_empty() {
+            let stored = victory_gpu::pipeline::library_added();
+            if stored > 0 {
+                let before = len();
+                known::save_library();
+                let after = len();
+                anyhow::ensure!(
+                    after > before,
+                    "the host pipeline library did not grow after {} pipelines stored ({} bytes before and after); not marking them made",
+                    stored,
+                    before
+                );
+            } else if index == 0 {
+                // They were all made without the library (static samplers):
+                // nothing to save, and nothing that a later run can load.
+                println!(
+                    "{} had no store in the library (they were already in it, or use static samplers); the driver alone keeps the latter",
+                    made_lines.len()
+                );
+            }
+        }
+        // Written only now: every one of these is in the library on disk.
+        for line in &made_lines {
+            writeln!(lock(&done_out), "{line}").context("writing warm-done.txt")?;
+        }
+        for line in &bad_lines {
+            writeln!(lock(&bad_out), "{line}").context("writing warm-bad.txt")?;
+        }
+        println!(
+            "batch {} of {}: {} loaded from the library, {} made, {} without, {:.0} s (library {} MB)",
+            index + 1,
+            all.len().div_ceil(batch),
+            loaded_after - loaded_before,
+            made_lines.len() - (loaded_after - loaded_before) as usize,
+            bad_lines.len(),
+            one.elapsed().as_secs_f64(),
+            len() / (1024 * 1024)
+        );
+    }
+    let (_, loaded, _) = victory_gpu::pipeline::library_counts();
+    println!(
+        "{made} have a host pipeline ({loaded} loaded from the library this run), {refused} without one, {skipped} skipped, in {:.0} s",
+        began.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn run_in(
@@ -382,6 +517,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         .collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    victory_gpu::pipeline::use_pipeline_cache(dir.to_path_buf());
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {
